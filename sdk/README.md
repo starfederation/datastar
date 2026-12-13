@@ -23,7 +23,7 @@ The SDK configuration system provides:
 ### Creating a New SDK
 
 1. Read the [Architecture Decision Record](./ADR.md) for SDK specifications
-2. Use [`datastar-sdk-config.json`](./datastar-sdk-config.json) as your source of constants
+2. Use [`datastar-sdk-config-v1.json`](./datastar-sdk-config-v1.json) as your source of constants
 3. Implement the required `ServerSentEventGenerator` interface
 4. Validate your implementation using the [test suite](./tests/README.md)
 
