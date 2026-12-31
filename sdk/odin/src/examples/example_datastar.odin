@@ -12,7 +12,7 @@ import "core:time"
 
 
 HELLO_MESSAGE :: "Hellope World!"
-DATASTAR_CDN_URL :: "https://cdn.jsdelivr.net/gh/starfederation/datastar@v1.0.1/bundles/datastar.js"
+DATASTAR_CDN_URL :: "https://cdn.jsdelivr.net/gh/starfederation/datastar@v1.0.5/bundles/datastar.js"
 ODIN_LOGO_URL :: "https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/odin.svg"
 SILKSCREEN_CSS_URL :: "https://fonts.googleapis.com/css2?family=Silkscreen:wght@400;700&display=swap"
 
@@ -146,9 +146,6 @@ hello_world :: proc(ctx: ^http.Ctx) {
 	}
 
 	if hello_state.store.Interval == 0 {
-		print_nice("hello_state.store.Interval")
-		fmt.println(hello_state.store.Interval)
-
 		sse := datastar.server_sent_event_generator(ctx)
 		hello_state.streaming = false
 		classes := []string{"success", "warning", "error"}
