@@ -9,10 +9,6 @@ import net "core:net"
 import "core:strings"
 import "core:time"
 
-testing_gero :: proc() {
-	fmt.println("TESTING GERO")
-}
-
 Event_Type :: enum {
 	Patch_Elements,
 	Patch_Signals,

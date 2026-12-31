@@ -11,6 +11,8 @@ Supports Datastar **1.0.5**.
 Runnable examples for every supported framework can be found in
 [`examples`](./examples).
 
+For the simple Hello World example: go to `/src/examples` and do `odin run example_datastar.odin -file`. Then go to `http://localhost:8080/` to see the program running.
+
 ## SDK conformance
 
 (WIP) Run the official Datastar SDK suite with Go:
