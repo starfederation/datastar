@@ -1,7 +1,6 @@
 // Icon: mdi:arrow
 // Slug: Sends fetch requests to the backend.
-// Description: Sends requests to the backend through the native EventSource
-// transport and handles the responses.
+// Description: Sends requests through the native EventSource transport.
 
 import { action } from '@engine'
 import {
@@ -41,16 +40,30 @@ type NativeEventSourceInit = EventSourceInit & {
   }
   openWhenHidden?: boolean
   responseMode?: 'sse' | 'any'
+  form?: HTMLFormElement
+  submitter?: HTMLElement | null
+  cancelKey?: string
+  cancelOnDisconnect?: Element | null
 }
 
-type EventSourceResponseEvent = Event & {
-  response: Response
+type NativeResponseEvent = Event & {
+  status: number
+  statusText: string
+  headers: Headers
+  url: string
+  ok: boolean
+  body: ArrayBuffer
 }
 
-// Map of abort controllers keyed by method and URL
-const abortControllers = new Map<string, Map<string, AbortController>>()
+type NativeStateEvent = Event & {
+  reason: string
+  attempt: number
+  delay: number
+}
+
 const methodSupportsRequestBody = (method: string): boolean =>
   !['GET', 'DELETE'].includes(method)
+const decoder = new TextDecoder()
 
 const createHttpMethod = (
   name: string,
@@ -60,7 +73,7 @@ const createHttpMethod = (
   action({
     name,
     apply: async (
-      { el, evt, error, cleanups },
+      { el, evt, error },
       url: string,
       {
         selector,
@@ -78,34 +91,15 @@ const createHttpMethod = (
         retryMaxCount = 10,
       }: FetchArgs = {},
     ) => {
-      const controller =
-        requestCancellation instanceof AbortController
-          ? requestCancellation
-          : new AbortController()
-      const cleanupName = `@${name}`
       const cancelOnDisconnect = requestCancellation === 'cleanup'
-      let requestCleanup: (() => void) | undefined
-      if (requestCancellation === 'auto' || cancelOnDisconnect) {
-        const controllers = abortControllers.get(method) ?? new Map()
-        controllers.get(url)?.abort()
-        controllers.set(url, controller)
-        abortControllers.set(method, controllers)
-      }
-      if (cancelOnDisconnect) {
-        cleanups.get(cleanupName)?.()
-        requestCleanup = async () => {
-          controller.abort()
-          await Promise.resolve()
-        }
-        cleanups.set(cleanupName, requestCleanup)
-      }
-
       let cleanupFn = () => {}
 
       try {
         if (!url?.length) {
           throw error('FetchNoUrlProvided', { action })
         }
+
+        dispatchFetch(STARTED, el, {})
 
         const headers: Record<string, any> = {
           Accept: 'text/event-stream, text/html, application/json',
@@ -119,6 +113,8 @@ const createHttpMethod = (
         const urlInstance = new URL(url, DOCUMENT.baseURI)
         const queryParams = new URLSearchParams(urlInstance.search)
         let body: BodyInit | undefined
+        let formEl: HTMLFormElement | null = null
+        let submitter: HTMLElement | null = null
 
         if (contentType === 'json') {
           startPeeking()
@@ -132,9 +128,9 @@ const createHttpMethod = (
             queryParams.set('datastar', encoded)
           }
         } else if (contentType === 'form') {
-          const formEl = (
+          formEl = (
             selector ? DOCUMENT.querySelector(selector) : el.closest('form')
-          ) as HTMLFormElement
+          ) as HTMLFormElement | null
           if (!formEl) {
             throw error('FetchFormNotFound', { action, selector })
           }
@@ -144,44 +140,26 @@ const createHttpMethod = (
             return
           }
 
-          const formData = new FormData(formEl)
-          let submitter = el as HTMLElement | null
-
+          let candidate = el as HTMLElement | null
           if (el === formEl && evt instanceof SubmitEvent) {
-            submitter = evt.submitter
-          } else {
+            candidate = evt.submitter
+          } else if (el !== formEl) {
             const preventDefault = (evt: Event) => evt.preventDefault()
             formEl.addEventListener('submit', preventDefault)
             cleanupFn = () => {
-              formEl.removeEventListener('submit', preventDefault)
+              formEl!.removeEventListener('submit', preventDefault)
             }
           }
-
           if (
-            submitter instanceof HTMLButtonElement ||
-            (submitter instanceof HTMLInput && submitter.type === 'submit')
+            candidate instanceof HTMLButtonElement ||
+            (candidate instanceof HTMLInput && candidate.type === 'submit')
           ) {
-            const name = submitter.getAttribute('name')
-            if (name) formData.append(name, submitter.value)
-          }
-
-          const multipart =
-            formEl.getAttribute('enctype') === 'multipart/form-data'
-          if (!multipart) {
-            headers['Content-Type'] = 'application/x-www-form-urlencoded'
-          }
-
-          const formParams = new URLSearchParams(formData as any)
-          if (methodSupportsRequestBody(method)) {
-            body = multipart ? formData : formParams
-          } else {
-            for (const [key, value] of formParams) {
-              queryParams.append(key, value)
-            }
+            submitter = candidate
           }
         } else {
           throw error('FetchInvalidContentType', { action, contentType })
         }
+
         urlInstance.search = queryParams.toString()
         const requestUrl = urlInstance.toString()
 
@@ -194,13 +172,10 @@ const createHttpMethod = (
                 ? 'always'
                 : 'never'
 
-        dispatchFetch(STARTED, el, {})
-
-        const source = new EventSource(requestUrl, {
+        const options: NativeEventSourceInit = {
           method,
           headers,
           body,
-          signal: controller.signal,
           retry: {
             policy: retryPolicy,
             interval: retryInterval,
@@ -210,120 +185,107 @@ const createHttpMethod = (
           },
           openWhenHidden,
           responseMode: 'any',
-        } as NativeEventSourceInit as EventSourceInit)
+          cancelKey:
+            requestCancellation === 'auto' || cancelOnDisconnect
+              ? `${method} ${url}`
+              : '',
+          cancelOnDisconnect: cancelOnDisconnect ? el : null,
+          signal:
+            requestCancellation instanceof AbortController
+              ? requestCancellation.signal
+              : undefined,
+        }
+        if (formEl) {
+          options.form = formEl
+          options.submitter = submitter
+        }
 
-        let settled = false
+        const source = new EventSource(
+          requestUrl,
+          options as NativeEventSourceInit as EventSourceInit,
+        )
 
-        await new Promise<void>((resolve, reject) => {
-          let sawHttpError = false
-          let retryEvents = 0
-
+        await new Promise<void>((resolve) => {
+          let settled = false
           const finish = () => {
             if (settled) return
             settled = true
-            source.close()
             resolve()
           }
 
-          const dispatchNonSSE = async (
+          const dispatchNonSSE = (
             dispatchType: string,
-            response: Response,
+            response: NativeResponseEvent,
             name: string,
-            responseOverrides?: ResponseOverrides,
+            overrides?: ResponseOverrides,
             ...argNames: string[]
           ) => {
             const argsRaw: WatcherArgs = {
-              [name]: await response.text(),
+              [name]: decoder.decode(response.body),
             }
             for (const n of argNames) {
               let v = response.headers.get(`datastar-${kebab(n)}`)
-              if (responseOverrides) {
-                const o = (responseOverrides as any)[n]
+              if (overrides) {
+                const o = (overrides as any)[n]
                 if (o) v = typeof o === 'string' ? o : JSON.stringify(o)
               }
               if (v) argsRaw[n] = v
             }
-            if (!cancelOnDisconnect || el.isConnected) {
-              dispatchFetch(dispatchType, el, argsRaw)
-            }
+            dispatchFetch(dispatchType, el, argsRaw)
           }
 
           source.addEventListener('response', (evt) => {
-            void (async () => {
-              const response = (evt as unknown as EventSourceResponseEvent)
-                .response
-              const status = response.status
-              if (status >= 400) {
-                sawHttpError = true
-                dispatchFetch(ERROR, el, { status: status.toString() })
-                return
-              }
-              if (status !== 200) {
-                // 204, redirects, and other terminal statuses.
-                finish()
-                return
-              }
+            const response = evt as unknown as NativeResponseEvent
+            const status = response.status
+            if (status >= 400) {
+              dispatchFetch(ERROR, el, { status: status.toString() })
+              return
+            }
+            if (!response.ok) return
 
-              const ct = response.headers.get('Content-Type')
-              if (ct?.includes('text/html')) {
-                await dispatchNonSSE(
-                  'datastar-patch-elements',
-                  response,
-                  'elements',
-                  responseOverrides,
-                  'selector',
-                  'mode',
-                  'namespace',
-                  'useViewTransition',
-                  'viewTransitionSelector',
-                )
-                finish()
-                return
-              }
-
-              if (ct?.includes('application/json')) {
-                await dispatchNonSSE(
-                  'datastar-patch-signals',
-                  response,
-                  'signals',
-                  responseOverrides,
-                  'onlyIfMissing',
-                )
-                finish()
-                return
-              }
-
-              if (ct?.includes('text/javascript')) {
-                const script = DOCUMENT.createElement('script')
-                const scriptAttributesHeader = response.headers.get(
-                  'datastar-script-attributes',
-                )
-
-                if (scriptAttributesHeader) {
-                  for (const [name, value] of Object.entries(
-                    JSON.parse(scriptAttributesHeader),
-                  )) {
-                    script.setAttribute(name, value as string)
-                  }
+            const ct = response.headers.get('Content-Type')
+            if (ct?.includes('text/html')) {
+              dispatchNonSSE(
+                'datastar-patch-elements',
+                response,
+                'elements',
+                responseOverrides,
+                'selector',
+                'mode',
+                'namespace',
+                'useViewTransition',
+                'viewTransitionSelector',
+              )
+              return
+            }
+            if (ct?.includes('application/json')) {
+              dispatchNonSSE(
+                'datastar-patch-signals',
+                response,
+                'signals',
+                responseOverrides,
+                'onlyIfMissing',
+              )
+              return
+            }
+            if (ct?.includes('text/javascript')) {
+              const script = DOCUMENT.createElement('script')
+              const attributes = response.headers.get(
+                'datastar-script-attributes',
+              )
+              if (attributes) {
+                for (const [name, value] of Object.entries(
+                  JSON.parse(attributes),
+                )) {
+                  script.setAttribute(name, value as string)
                 }
-                const content = await response.text()
-                prepareScript(script, content)
-                DOCUMENT.head.appendChild(script)
-                finish()
-                return
               }
-
-              finish()
-            })().catch((err) => {
-              if (settled) return
-              settled = true
-              source.close()
-              reject(err)
-            })
+              prepareScript(script, decoder.decode(response.body))
+              DOCUMENT.head.appendChild(script)
+            }
           })
 
           const onSSEEvent = (evt: Event) => {
-            const type = evt.type
             const data = (evt as MessageEvent).data
             if (typeof data !== 'string') return
             const argsRawLines: Record<string, string[]> = {}
@@ -337,35 +299,23 @@ const createHttpMethod = (
               Object.entries(argsRawLines).map(([k, v]) => [k, v.join('\n')]),
             )
             if (!cancelOnDisconnect || el.isConnected) {
-              dispatchFetch(type, el, argsRaw)
+              dispatchFetch(evt.type, el, argsRaw)
             }
           }
 
           source.addEventListener('datastar-patch-elements', onSSEEvent)
           source.addEventListener('datastar-patch-signals', onSSEEvent)
 
-          source.addEventListener('error', () => {
+          source.addEventListener('retry', () => {
+            dispatchFetch(RETRYING, el, {})
+          })
+
+          source.addEventListener('close', (evt) => {
             if (settled) return
-            if (controller.signal.aborted) {
-              finish()
-              return
+            if ((evt as unknown as NativeStateEvent).reason === 'retries-exhausted') {
+              dispatchFetch(RETRIES_FAILED, el, {})
             }
-            if (source.readyState === EventSource.CONNECTING) {
-              retryEvents++
-              dispatchFetch(RETRYING, el, {})
-              return
-            }
-            if (source.readyState === EventSource.CLOSED) {
-              if (retryEvents > 0 || !sawHttpError) {
-                if (retryEvents > 0) {
-                  dispatchFetch(RETRIES_FAILED, el, {})
-                }
-                finish()
-                return
-              }
-              finish()
-              return
-            }
+            finish()
           })
         })
       } catch (err: any) {
@@ -377,9 +327,6 @@ const createHttpMethod = (
       } finally {
         dispatchFetch(FINISHED, el, {})
         cleanupFn()
-        if (cleanups.get(cleanupName) === requestCleanup) {
-          cleanups.delete(cleanupName)
-        }
       }
     },
   })
